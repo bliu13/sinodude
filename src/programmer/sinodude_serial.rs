@@ -158,6 +158,25 @@ pub struct SinodudeSerialProgrammer {
     stored_serial_number: Option<[u8; 4]>,
 }
 
+/// Sectors intersecting `[start_addr, end_addr)` for `sector_size`-byte
+/// sectors. Ceil/saturating arithmetic keeps an empty or inverted range at
+/// zero instead of underflowing (the sinolink backend behaves the same).
+fn sector_count(start_addr: u32, end_addr: u32, sector_size: u32) -> u32 {
+    end_addr
+        .div_ceil(sector_size)
+        .saturating_sub(start_addr / sector_size)
+}
+
+/// Offset of `address` within a `window`-byte region based at `base`, or
+/// `None` when the field would not lie entirely inside the window. Custom
+/// field layouts come from vendor-generated part data, so every window-relative
+/// slice is validated instead of assumed.
+fn offset_in_window(address: u32, base: u32, len: usize, window: usize) -> Option<usize> {
+    let offset = address.checked_sub(base)? as usize;
+    let end = offset.checked_add(len)?;
+    (end <= window).then_some(offset)
+}
+
 impl SinodudeSerialProgrammer {
     pub fn new(
         port_name: &str,
@@ -494,8 +513,7 @@ impl SinodudeSerialProgrammer {
 
         // Extract operation_number
         let field = &self.chip_type.operation_number;
-        let offset = (field.address - customer_id_addr) as usize;
-        if offset + 2 <= REGION_SIZE {
+        if let Some(offset) = offset_in_window(field.address, customer_id_addr, 2, REGION_SIZE) {
             let operation_number: [u8; 2] = buffer[offset..offset + 2].try_into().unwrap();
             eprintln!("Operation Number: {}", hex_string(&operation_number));
             self.stored_operation_number = Some(operation_number);
@@ -503,37 +521,39 @@ impl SinodudeSerialProgrammer {
 
         // Extract security bits
         let field = &self.chip_type.security;
-        let offset = (field.address - customer_id_addr) as usize;
         let security_len = self.chip_type.security_length();
-        if security_len > 0 && offset + security_len <= REGION_SIZE {
-            let security_bits = buffer[offset..offset + security_len].to_vec();
-            if self.chip_type.security_record_format == SecurityRecordFormat::Record19 {
-                let (read, write) = self.chip_type.decode_protection_record(&security_bits);
-                let groups = self.chip_type.protect_group_count();
-                let r = read.iter().filter(|&&b| b).count();
-                let w = write.iter().filter(|&&b| b).count();
-                if r == 0 && w == 0 {
-                    eprintln!("Security: unprotected ({} groups)", groups);
+        if security_len > 0 {
+            if let Some(offset) =
+                offset_in_window(field.address, customer_id_addr, security_len, REGION_SIZE)
+            {
+                let security_bits = buffer[offset..offset + security_len].to_vec();
+                if self.chip_type.security_record_format == SecurityRecordFormat::Record19 {
+                    let (read, write) = self.chip_type.decode_protection_record(&security_bits);
+                    let groups = self.chip_type.protect_group_count();
+                    let r = read.iter().filter(|&&b| b).count();
+                    let w = write.iter().filter(|&&b| b).count();
+                    if r == 0 && w == 0 {
+                        eprintln!("Security: unprotected ({} groups)", groups);
+                    } else {
+                        eprintln!(
+                            "Security: {}/{} group(s) read-protected, {}/{} write-protected (sinodude security to list them)",
+                            r, groups, w, groups
+                        );
+                    }
                 } else {
                     eprintln!(
-                        "Security: {}/{} group(s) read-protected, {}/{} write-protected (sinodude security to list them)",
-                        r, groups, w, groups
+                        "Security region ({} bytes, record format unknown): {}",
+                        security_len,
+                        hex_string(&security_bits)
                     );
                 }
-            } else {
-                eprintln!(
-                    "Security region ({} bytes, record format unknown): {}",
-                    security_len,
-                    hex_string(&security_bits)
-                );
+                self.stored_security = Some(security_bits);
             }
-            self.stored_security = Some(security_bits);
         }
 
         // Extract serial_number
         let field = &self.chip_type.serial_number;
-        let offset = (field.address - customer_id_addr) as usize;
-        if offset + 4 <= REGION_SIZE {
+        if let Some(offset) = offset_in_window(field.address, customer_id_addr, 4, REGION_SIZE) {
             let serial_number: [u8; 4] = buffer[offset..offset + 4].try_into().unwrap();
             eprintln!("Serial Number: {}", hex_string(&serial_number));
             self.stored_serial_number = Some(serial_number);
@@ -542,10 +562,22 @@ impl SinodudeSerialProgrammer {
         // Extract and handle code options
         let field = &self.chip_type.customer_option;
         let option_byte_count = self.chip_type.option_byte_count;
-        let offset = (field.address - customer_id_addr) as usize;
         let first_part_size = 4.min(option_byte_count);
 
-        // First part from main buffer
+        // First part from main buffer. The layout comes from vendor-generated
+        // part data, so only read it when it actually lands inside the window.
+        let Some(offset) = offset_in_window(
+            field.address,
+            customer_id_addr,
+            first_part_size,
+            REGION_SIZE,
+        ) else {
+            eprintln!(
+                "Warning: customer option at {:#x} does not fit the {}-byte window based at {:#x}; skipping code options",
+                field.address, REGION_SIZE, customer_id_addr
+            );
+            return Ok(());
+        };
         let mut code_options = buffer[offset..offset + first_part_size].to_vec();
 
         // Read upper bytes from 0x1100 in separate transaction if needed
@@ -822,14 +854,13 @@ impl SinodudeSerialProgrammer {
     ) -> Result<(), SinodudeSerialProgrammerError> {
         let sector_size = self.chip_type.sector_size as u32;
         let first_sector = start_addr / sector_size;
-        let last_sector = (end_addr.saturating_sub(1)) / sector_size;
-        let num_sectors = last_sector - first_sector + 1;
+        let num_sectors = sector_count(start_addr, end_addr, sector_size);
 
         eprintln!(
             "Erasing {} sector(s) from {:#x} to {:#x}...",
             num_sectors,
             first_sector * sector_size,
-            (last_sector + 1) * sector_size
+            (first_sector as u64 + num_sectors as u64) * sector_size as u64
         );
 
         let progress = ProgressBar::new(num_sectors as u64);
@@ -842,11 +873,11 @@ impl SinodudeSerialProgrammer {
         progress.set_message("Erasing");
 
         let start = Instant::now();
-        for sector in first_sector..=last_sector {
+        for sector_index in 0..num_sectors {
             self.check_cancelled().inspect_err(|_| {
                 progress.abandon_with_message("Cancelled");
             })?;
-            let sector_addr = sector * sector_size;
+            let sector_addr = (first_sector + sector_index) * sector_size;
             self.erase_sector(sector_addr).inspect_err(|_| {
                 progress.abandon_with_message("Erase failed");
             })?;
@@ -1263,8 +1294,9 @@ impl SinodudeSerialProgrammer {
             let data = operation_number.or(stored);
             if let Some(data) = data {
                 let field = &self.chip_type.operation_number;
-                let offset = (field.address - customer_id_addr) as usize;
-                if offset + 2 <= REGION_SIZE {
+                if let Some(offset) =
+                    offset_in_window(field.address, customer_id_addr, 2, REGION_SIZE)
+                {
                     buffer[offset..offset + 2].copy_from_slice(data);
                 }
             }
@@ -1280,14 +1312,22 @@ impl SinodudeSerialProgrammer {
             };
             let data = customer_option.or(stored);
             let field = &self.chip_type.customer_option;
-            let offset = (field.address - customer_id_addr) as usize;
 
             if let Some(data) = data {
-                // First 4 bytes go to the buffer at customer_option offset
-                let first_part_len = data.len().min(4).min(REGION_SIZE - offset);
-                if offset < REGION_SIZE {
-                    buffer[offset..offset + first_part_len]
-                        .copy_from_slice(&data[..first_part_len]);
+                // First 4 bytes go to the buffer at customer_option offset.
+                // Only write what lands inside the window; vendor layouts may
+                // place the field outside it, and the window arithmetic must
+                // not underflow when that happens.
+                if let Some(offset) = field
+                    .address
+                    .checked_sub(customer_id_addr)
+                    .map(|offset| offset as usize)
+                {
+                    if offset < REGION_SIZE {
+                        let first_part_len = data.len().min(4).min(REGION_SIZE - offset);
+                        buffer[offset..offset + first_part_len]
+                            .copy_from_slice(&data[..first_part_len]);
+                    }
                 }
                 // Remaining bytes (if any) go to 0x1100
                 if data.len() > 4 {
@@ -1299,10 +1339,15 @@ impl SinodudeSerialProgrammer {
         {
             if let Some(data) = security {
                 let field = &self.chip_type.security;
-                let offset = (field.address - customer_id_addr) as usize;
-                let len = data.len().min(REGION_SIZE - offset);
-                if offset < REGION_SIZE {
-                    buffer[offset..offset + len].copy_from_slice(&data[..len]);
+                if let Some(offset) = field
+                    .address
+                    .checked_sub(customer_id_addr)
+                    .map(|offset| offset as usize)
+                {
+                    if offset < REGION_SIZE {
+                        let len = data.len().min(REGION_SIZE - offset);
+                        buffer[offset..offset + len].copy_from_slice(&data[..len]);
+                    }
                 }
             }
         }
@@ -1316,8 +1361,9 @@ impl SinodudeSerialProgrammer {
             let data = serial_number.or(stored);
             if let Some(data) = data {
                 let field = &self.chip_type.serial_number;
-                let offset = (field.address - customer_id_addr) as usize;
-                if offset + 4 <= REGION_SIZE {
+                if let Some(offset) =
+                    offset_in_window(field.address, customer_id_addr, 4, REGION_SIZE)
+                {
                     buffer[offset..offset + 4].copy_from_slice(data);
                 }
             }
@@ -1513,5 +1559,59 @@ impl Drop for SinodudeSerialProgrammer {
         if self.connected {
             let _ = self.disconnect();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sector_count_covers_the_requested_range() {
+        assert_eq!(sector_count(0, 0x1000, 0x1000), 1);
+        assert_eq!(sector_count(0, 0x2000, 0x1000), 2);
+        // A range ending inside a sector still counts that sector.
+        assert_eq!(sector_count(0x100, 0x200, 0x100), 1);
+        assert_eq!(sector_count(0x1000, 0x1000, 0x1000), 0); // empty range
+    }
+
+    #[test]
+    fn sector_count_survives_inverted_and_extreme_ranges() {
+        // Regressions: these underflowed/overflowed the old count arithmetic.
+        assert_eq!(sector_count(0x2000, 0x1000, 0x1000), 0);
+        assert_eq!(sector_count(u32::MAX - 0xF, u32::MAX, 0x1000), 1);
+        assert_eq!(sector_count(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn offset_in_window_locates_fields_inside_the_window() {
+        // A field at the base starts at offset 0; one ending exactly at the
+        // window edge still fits.
+        assert_eq!(offset_in_window(0x100, 0x100, 4, 64), Some(0));
+        assert_eq!(offset_in_window(0x104, 0x100, 4, 64), Some(4));
+        assert_eq!(offset_in_window(0x13C, 0x100, 4, 64), Some(60)); // 60 + 4 == 64
+                                                                     // A zero-length field at the base is trivially inside.
+        assert_eq!(offset_in_window(0x100, 0x100, 0, 64), Some(0));
+    }
+
+    #[test]
+    fn offset_in_window_rejects_fields_outside_the_window() {
+        // Below the base: the subtraction would underflow.
+        assert_eq!(offset_in_window(0x0FF, 0x100, 1, 64), None);
+        // One byte, then a field, past the window edge.
+        assert_eq!(offset_in_window(0x141, 0x100, 4, 64), None); // 65 + 4 > 64
+        assert_eq!(offset_in_window(0x200, 0x100, 1, 64), None);
+        // A far-away vendor sentinel (e.g. security at 0xfff8000) is rejected.
+        assert_eq!(offset_in_window(0xFFF8000, 0x0, 25, 64), None);
+    }
+
+    #[test]
+    fn offset_in_window_survives_extreme_arithmetic() {
+        // A near-u32::MAX address must be rejected (via the window check on
+        // 64-bit, via checked_add overflow on 32-bit), never wrapped.
+        assert_eq!(offset_in_window(u32::MAX, 0, 1, 64), None);
+        // A field exactly filling the window fits; one byte past it does not.
+        assert_eq!(offset_in_window(0, 0, 64, 64), Some(0));
+        assert_eq!(offset_in_window(0, 0, 65, 64), None);
     }
 }

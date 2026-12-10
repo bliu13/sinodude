@@ -16,3 +16,6 @@ target-applies-to-host = true
 
 # To build for ATmega328PB instead, override RUSTFLAGS:
 # RUSTFLAGS="-C target-cpu=atmega328pb" cargo build --release --no-default-features --features atmega328pb
+
+# To build for ATmega32U4 (Arduino Leonardo) instead, override RUSTFLAGS:
+# RUSTFLAGS="-C target-cpu=atmega32u4" cargo build --release --no-default-features --features atmega32u4

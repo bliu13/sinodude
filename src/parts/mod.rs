@@ -692,7 +692,10 @@ impl Part {
         if self.security.address == 0 {
             return 0;
         }
-        self.serial_number.address as usize - self.security.address as usize
+        // Saturating: an inverted range yields 0 rather than underflowing.
+        self.serial_number
+            .address
+            .saturating_sub(self.security.address) as usize
     }
 
     /// Returns the non-editable default bits for the upper code options (bytes 4+).
@@ -1226,6 +1229,69 @@ mod protection_tests {
             if part.security_level == 3 {
                 assert_eq!(part.sectors_per_protect_bit(), 4, "{:?}", part.part_number);
             }
+        }
+    }
+
+    #[test]
+    fn code_option_field_addresses_are_at_or_above_customer_id() {
+        // get_code_options and write_custom_fields locate each custom field
+        // relative to customer_id, the base of the 64-byte window. A field
+        // below the base cannot be addressed inside the window, so vendor
+        // data must never place one there.
+        for (name, part) in PARTS.entries() {
+            let base = part.customer_id.address;
+            for (what, address) in [
+                ("operation_number", part.operation_number.address),
+                ("customer_option", part.customer_option.address),
+                ("security", part.security.address),
+                ("serial_number", part.serial_number.address),
+            ] {
+                assert!(
+                    address >= base,
+                    "{name}: {what} address {address:#x} below customer_id base {base:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn customer_option_fits_the_read_window() {
+        // get_code_options slices the first four bytes of customer_option out
+        // of the 64-byte window read at customer_id. If the field does not fit,
+        // code options are skipped, so every part must place it inside the
+        // window for options to be readable at all.
+        const REGION_SIZE: usize = 64;
+        for (name, part) in PARTS.entries() {
+            let Some(offset) = part
+                .customer_option
+                .address
+                .checked_sub(part.customer_id.address)
+            else {
+                panic!(
+                    "{name}: customer_option {:#x} below customer_id {:#x}",
+                    part.customer_option.address, part.customer_id.address
+                );
+            };
+            let first_part = 4.min(part.option_byte_count);
+            assert!(
+                (offset as usize) + first_part <= REGION_SIZE,
+                "{name}: customer_option offset {offset:#x} + {first_part} does not fit the {REGION_SIZE}-byte window"
+            );
+        }
+    }
+
+    #[test]
+    fn code_option_mask_covers_every_option_byte() {
+        // get_code_options indexes code_option_mask up to option_byte_count - 1
+        // without a bounds guard (the defaults are padded internally, the mask
+        // is not).
+        for (name, part) in PARTS.entries() {
+            assert!(
+                part.code_option_mask.len() >= part.option_byte_count,
+                "{name}: mask is {} bytes but option_byte_count is {}",
+                part.code_option_mask.len(),
+                part.option_byte_count
+            );
         }
     }
 }

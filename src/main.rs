@@ -16,9 +16,15 @@ fn parse_hex(s: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     if !s.len().is_multiple_of(2) {
         return Err("Hex string must have even length".into());
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.into()))
+    // Slice the bytes rather than the string: indexing a `str` at a byte
+    // offset that is not a char boundary would panic on multi-byte input.
+    s.as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let pair = std::str::from_utf8(pair)
+                .map_err(|_| "Hex string contains non-ASCII characters")?;
+            u8::from_str_radix(pair, 16).map_err(|e| e.into())
+        })
         .collect()
 }
 
@@ -919,6 +925,35 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_hex_accepts_digit_pairs() {
+        assert_eq!(parse_hex("a1b2c3").unwrap(), vec![0xa1, 0xb2, 0xc3]);
+        assert_eq!(parse_hex("0xA1B2").unwrap(), vec![0xa1, 0xb2]);
+        assert_eq!(parse_hex("0X0400").unwrap(), vec![0x04, 0x00]);
+        assert_eq!(parse_hex("").unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn parse_hex_rejects_malformed_input() {
+        assert!(parse_hex("abc").is_err()); // odd length
+        assert!(parse_hex("zz").is_err()); // not hex digits
+    }
+
+    #[test]
+    fn parse_hex_rejects_non_ascii_without_panicking() {
+        // Regression: slicing the string at byte offsets panicked when a
+        // multi-byte UTF-8 character straddled a pair boundary.
+        assert!(parse_hex("aé01b").is_err()); // é straddles the first pair
+        assert!(parse_hex("é01").is_err()); // valid UTF-8, not hex digits
+    }
+
+    #[test]
+    fn parse_addr_accepts_decimal_and_hex() {
+        assert_eq!(parse_addr("4096").unwrap(), 4096);
+        assert_eq!(parse_addr("0x1000").unwrap(), 4096);
+        assert!(parse_addr("0xzz").is_err());
+    }
 
     #[test]
     fn unlock_key_pads_six_byte_password() {

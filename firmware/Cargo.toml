@@ -8,6 +8,7 @@ license = "MIT"
 default = ["atmega328p"]
 atmega328p = ["avr-device/atmega328p", "atmega-hal/atmega328p"]
 atmega328pb = ["avr-device/atmega328pb", "atmega-hal/atmega328pb"]
+atmega32u4 = ["avr-device/atmega32u4", "atmega-hal/atmega32u4"]
 
 [dependencies]
 avr-device = { version = "0.8" }

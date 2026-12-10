@@ -3,4 +3,6 @@ board = "nano-new"
 # After flashing, open the serial console at 115200 baud.
 open-console = false
 serial-baudrate = 115200
-port = "/dev/cu.usbserial-AQ01L73V"
+# Leave `port` unset to auto-detect; this works for boards with a known USB
+# ID (e.g. leonardo). Nano-class boards cannot be auto-detected, so set
+# `port` here or use the RAVEDUDE_PORT environment variable if needed.

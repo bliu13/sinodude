@@ -4,21 +4,25 @@
 
 use core::{ops, panic::PanicInfo};
 
-use atmega_hal::{
-    clock::MHz16,
-    delay::Delay,
-    pac,
-    port::{mode, Pin, Pins, PD2, PD3, PD4, PD5, PD6},
-    prelude::*,
-    usart::{Baudrate, Usart},
-};
+#[cfg(feature = "atmega32u4")]
+use atmega_hal::port::{mode, Pin, Pins, PC6, PD0, PD1, PD4, PD7};
+#[cfg(not(feature = "atmega32u4"))]
+use atmega_hal::port::{mode, Pin, Pins, PD2, PD3, PD4, PD5, PD6};
+#[cfg(not(feature = "atmega32u4"))]
+use atmega_hal::usart::{Baudrate, Usart, UsartOps, UsartReader, UsartWriter};
+#[cfg(not(feature = "atmega32u4"))]
+use atmega_hal::Atmega;
+use atmega_hal::{clock::MHz16, delay::Delay, pac, prelude::*};
+#[cfg(feature = "atmega32u4")]
+mod usb_cdc;
+#[cfg(feature = "atmega32u4")]
+use usb_cdc::Cdc;
 
-// ICP Pin assignments (matching reference implementation)
-// TDO - D2 (input)
-// TMS - D3 (output)
-// TDI - D4 (output)
-// TCK - D5 (output)
-// Power - D6 (output)
+// ICP pin assignments for the 328P/PB builds (Arduino Nano header, matching
+// the reference implementation):
+// TDO - D2 (input), TMS - D3 (output), TDI - D4 (output), TCK - D5 (output),
+// Power - D6 (output).
+// The 32U4 header maps to different ports; see the IcpPins definitions below.
 
 // Firmware version
 const VERSION_MAJOR: u8 = 3;
@@ -80,12 +84,26 @@ enum Mode {
     Jtag,
 }
 
+#[cfg(not(feature = "atmega32u4"))]
 struct IcpPins {
     tdo: Pin<mode::Input<mode::PullUp>, PD2>,
     tms: Pin<mode::Output, PD3>,
     tdi: Pin<mode::Output, PD4>,
     tck: Pin<mode::Output, PD5>,
     power: Pin<mode::Output, PD6>,
+}
+
+// Arduino Leonardo (and other ATmega32U4 boards): the ICP signals sit on the
+// header pins D2..D6, which map to different 32U4 ports than on the 328P.
+// PD5 is not bonded out on the Leonardo (it drives the TX LED), so TCK uses
+// PC6/D5 and POWER uses PD7/D6.
+#[cfg(feature = "atmega32u4")]
+struct IcpPins {
+    tdo: Pin<mode::Input<mode::PullUp>, PD1>,
+    tms: Pin<mode::Output, PD0>,
+    tdi: Pin<mode::Output, PD4>,
+    tck: Pin<mode::Output, PC6>,
+    power: Pin<mode::Output, PD7>,
 }
 
 struct IcpController {
@@ -234,7 +252,10 @@ impl IcpController {
             self.connected = true;
             true
         } else {
+            // Connection failed: cut target power instead of leaving the
+            // board powered from the programmer.
             self.connected = false;
+            self.power_off();
             false
         }
     }
@@ -361,6 +382,9 @@ impl IcpController {
 
             self.jtag_send_instruction(12);
         } else {
+            // Every caller passes `Mode::Icp` or `Mode::Jtag`; reaching this
+            // arm would be an internal logic error, and halting loudly is
+            // safer than continuing in an unknown mode.
             panic!("Invalid mode switch");
         }
     }
@@ -645,6 +669,10 @@ impl IcpController {
         };
 
         if chip_type != 1 {
+            // TODO(KI-3): the read space-select byte below is 0xFE for every
+            // chip type except 1, while icp_select_program_space uses 0xF0 for
+            // types 2/4/6/7. Verify against the vendor ICP spec or a bench
+            // measurement before changing; see docs/known-issues.md.
             self.send_icp_byte(0x46);
             self.send_icp_byte(0xFE);
             self.send_icp_byte(0xFF);
@@ -677,6 +705,12 @@ impl IcpController {
     }
 
     fn icp_write_region(&mut self, addr: u32, data: &[u8], custom_block: bool) -> bool {
+        // The write preamble consumes data[0] and data[1]; reject short
+        // payloads instead of indexing out of bounds (panic=abort halts).
+        if data.len() < 2 {
+            return false;
+        }
+
         self.switch_mode(Mode::Icp);
 
         let Some(chip_type) = self.chip_type else {
@@ -843,6 +877,47 @@ impl IcpController {
     }
 }
 
+/// Byte stream to and from the host. The 328P/PB builds use hardware USART0;
+/// the 32U4 build uses a USB CDC-ACM device (see [`usb_cdc`]).
+trait HostLink {
+    fn read_byte(&mut self) -> nb::Result<u8, core::convert::Infallible>;
+    fn write_byte(&mut self, byte: u8) -> nb::Result<(), core::convert::Infallible>;
+}
+
+#[cfg(not(feature = "atmega32u4"))]
+struct UartLink<USART, RX, TX, CLOCK>
+where
+    USART: UsartOps<Atmega, RX, TX>,
+{
+    rx: UsartReader<USART, RX, TX, CLOCK>,
+    tx: UsartWriter<USART, RX, TX, CLOCK>,
+}
+
+#[cfg(not(feature = "atmega32u4"))]
+impl<USART, RX, TX, CLOCK> HostLink for UartLink<USART, RX, TX, CLOCK>
+where
+    USART: UsartOps<Atmega, RX, TX>,
+{
+    fn read_byte(&mut self) -> nb::Result<u8, core::convert::Infallible> {
+        self.rx.read()
+    }
+
+    fn write_byte(&mut self, byte: u8) -> nb::Result<(), core::convert::Infallible> {
+        self.tx.write(byte)
+    }
+}
+
+#[cfg(feature = "atmega32u4")]
+impl HostLink for Cdc {
+    fn read_byte(&mut self) -> nb::Result<u8, core::convert::Infallible> {
+        Cdc::read_byte(self)
+    }
+
+    fn write_byte(&mut self, byte: u8) -> nb::Result<(), core::convert::Infallible> {
+        Cdc::write_byte(self, byte)
+    }
+}
+
 #[atmega_hal::entry]
 fn main() -> ! {
     let dp = pac::Peripherals::take().unwrap();
@@ -850,24 +925,41 @@ fn main() -> ! {
     let pins = Pins::new(dp.PORTB, dp.PORTC, dp.PORTD);
     #[cfg(feature = "atmega328pb")]
     let pins = Pins::new(dp.PORTB, dp.PORTC, dp.PORTD, dp.PORTE);
+    #[cfg(feature = "atmega32u4")]
+    let pins = Pins::new(dp.PORTB, dp.PORTC, dp.PORTD, dp.PORTE, dp.PORTF);
 
-    // Setup serial at 115200 baud
+    // Host link: hardware USART at 115200 baud on the 328P/PB; USB CDC-ACM on
+    // the 32U4 (the Leonardo has no USB-to-UART bridge).
+    #[cfg(not(feature = "atmega32u4"))]
     let serial = Usart::new(
         dp.USART0,
         pins.pd0,
         pins.pd1.into_output(),
         Baudrate::<MHz16>::new(115200),
     );
-
-    let (mut rx, mut tx) = serial.split();
+    #[cfg(not(feature = "atmega32u4"))]
+    let (rx, tx) = serial.split();
+    #[cfg(not(feature = "atmega32u4"))]
+    let mut link = UartLink { rx, tx };
+    #[cfg(feature = "atmega32u4")]
+    let mut link = Cdc::new(dp.USB_DEVICE, dp.PLL);
 
     // Setup ICP pins
+    #[cfg(not(feature = "atmega32u4"))]
     let icp_pins = IcpPins {
         tdo: pins.pd2.into_pull_up_input(),
         tms: pins.pd3.into_output(),
         tdi: pins.pd4.into_output(),
         tck: pins.pd5.into_output(),
         power: pins.pd6.into_output(),
+    };
+    #[cfg(feature = "atmega32u4")]
+    let icp_pins = IcpPins {
+        tdo: pins.pd1.into_pull_up_input(),
+        tms: pins.pd0.into_output(),
+        tdi: pins.pd4.into_output(),
+        tck: pins.pc6.into_output(),
+        power: pins.pd7.into_output(),
     };
 
     let mut icp = IcpController::new(icp_pins);
@@ -877,252 +969,324 @@ fn main() -> ! {
     // Buffer for flash operations
     let mut buffer: [u8; 1024] = [0; 1024];
 
-    loop {
-        // Wait for command
-        let Ok(cmd_byte) = nb::block!(rx.read());
-        match cmd_byte {
-            cmd::CMD_PING => {
-                // Simple ping response
-                let _ = nb::block!(tx.write(cmd::RSP_OK));
-                let _ = nb::block!(tx.write(b'S'));
-                let _ = nb::block!(tx.write(b'W'));
-            }
+    command_loop(&mut link, &mut icp, &mut buffer)
+}
 
-            cmd::CMD_GET_VERSION => {
-                // Return firmware version (major, minor)
-                let _ = nb::block!(tx.write(cmd::RSP_DATA));
-                let _ = nb::block!(tx.write(VERSION_MAJOR));
-                let _ = nb::block!(tx.write(VERSION_MINOR));
-            }
+/// Spin budget for one command's host I/O. The host sends a command together
+/// with all of its arguments and reads the response right away, so a command's
+/// link traffic always completes in milliseconds of real time. Running out of
+/// budget means the host has gone away (crashed program, unplugged cable):
+/// the command is abandoned and the loop returns to waiting for the next one
+/// instead of spinning forever inside `nb::block!`, which never escapes
+/// `WouldBlock`. The USB layer's own waits are bounded separately (see
+/// `usb_cdc.rs`); this budget covers the gaps between them.
+const LINK_WAIT_LIMIT: u32 = 2_000_000;
 
-            cmd::CMD_CONNECT => {
-                if icp.connect() {
-                    let _ = nb::block!(tx.write(cmd::RSP_OK));
-                } else {
-                    let _ = nb::block!(tx.write(cmd::RSP_ERR));
-                }
-            }
+/// One command's host I/O. Argument reads, payload reads, and response writes
+/// all share a single progress budget, so a host that disappears mid-command
+/// can stall the programmer for at most `LINK_WAIT_LIMIT` spins.
+struct HostIo<'a, L: HostLink> {
+    link: &'a mut L,
+    spins: u32,
+}
 
-            cmd::CMD_DISCONNECT => {
-                icp.disconnect();
-                let _ = nb::block!(tx.write(cmd::RSP_OK));
-            }
+impl<'a, L: HostLink> HostIo<'a, L> {
+    fn new(link: &'a mut L) -> Self {
+        Self {
+            link,
+            spins: LINK_WAIT_LIMIT,
+        }
+    }
 
-            cmd::CMD_GET_ID => {
-                let id = icp.jtag_get_id();
-                let _ = nb::block!(tx.write(cmd::RSP_DATA));
-                let _ = nb::block!(tx.write((id & 0xFF) as u8));
-                let _ = nb::block!(tx.write((id >> 8) as u8));
-            }
-
-            cmd::CMD_SET_CONFIG => {
-                let chip_type = nb::block!(rx.read()).unwrap_or(0);
-                icp.set_chip_type(chip_type);
-                let _ = nb::block!(tx.write(cmd::RSP_OK));
-            }
-
-            cmd::CMD_GET_CONFIG => {
-                if let Some(chip_type) = icp.chip_type {
-                    let _ = nb::block!(tx.write(cmd::RSP_DATA));
-                    let _ = nb::block!(tx.write(chip_type));
-                } else {
-                    let _ = nb::block!(tx.write(cmd::RSP_ERR));
-                }
-            }
-
-            cmd::CMD_READ_FLASH => {
-                // Read address (4 bytes) and length (2 bytes)
-                let addr = {
-                    let b0 = nb::block!(rx.read()).unwrap_or(0);
-                    let b1 = nb::block!(rx.read()).unwrap_or(0);
-                    let b2 = nb::block!(rx.read()).unwrap_or(0);
-                    let b3 = nb::block!(rx.read()).unwrap_or(0);
-                    u32::from_le_bytes([b0, b1, b2, b3])
-                };
-                let len = {
-                    let low = nb::block!(rx.read()).unwrap_or(0);
-                    let high = nb::block!(rx.read()).unwrap_or(0);
-                    u16::from_le_bytes([low, high]) as usize
-                };
-
-                // Clamp length to buffer size
-                let read_len = len.min(buffer.len());
-
-                if icp.icp_read_flash(addr, &mut buffer[..read_len], false) {
-                    let _ = nb::block!(tx.write(cmd::RSP_DATA));
-                    let _ = nb::block!(tx.write(read_len as u8));
-                    let _ = nb::block!(tx.write((read_len >> 8) as u8));
-                    for byte in buffer[..read_len].iter() {
-                        let _ = nb::block!(tx.write(*byte));
+    /// Read one command byte; `None` once the budget runs out.
+    fn recv_byte(&mut self) -> Option<u8> {
+        loop {
+            match self.link.read_byte() {
+                Ok(byte) => return Some(byte),
+                Err(nb::Error::WouldBlock) => {
+                    if self.spins == 0 {
+                        return None;
                     }
-                } else {
-                    let _ = nb::block!(tx.write(cmd::RSP_ERR));
+                    self.spins -= 1;
                 }
+                // The links are `Infallible`; unreachable.
+                Err(nb::Error::Other(_)) => return None,
             }
+        }
+    }
 
-            cmd::CMD_READ_CUSTOM_REGION => {
-                // Read address (4 bytes) and length (2 bytes)
-                let addr = {
-                    let b0 = nb::block!(rx.read()).unwrap_or(0);
-                    let b1 = nb::block!(rx.read()).unwrap_or(0);
-                    let b2 = nb::block!(rx.read()).unwrap_or(0);
-                    let b3 = nb::block!(rx.read()).unwrap_or(0);
-                    u32::from_le_bytes([b0, b1, b2, b3])
-                };
-                let len = {
-                    let low = nb::block!(rx.read()).unwrap_or(0);
-                    let high = nb::block!(rx.read()).unwrap_or(0);
-                    u16::from_le_bytes([low, high]) as usize
-                };
+    /// Read `buf` in full; `false` once the budget runs out.
+    fn recv_slice(&mut self, buf: &mut [u8]) -> bool {
+        for byte in buf.iter_mut() {
+            match self.recv_byte() {
+                Some(value) => *byte = value,
+                None => return false,
+            }
+        }
+        true
+    }
 
-                // Clamp length to buffer size
-                let read_len = len.min(buffer.len());
+    /// Read `N` command argument bytes; `None` once the budget runs out.
+    fn recv_args<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let mut args = [0u8; N];
+        if !self.recv_slice(&mut args) {
+            return None;
+        }
+        Some(args)
+    }
 
-                if icp.icp_read_flash(addr, &mut buffer[..read_len], true) {
-                    let _ = nb::block!(tx.write(cmd::RSP_DATA));
-                    let _ = nb::block!(tx.write(read_len as u8));
-                    let _ = nb::block!(tx.write((read_len >> 8) as u8));
-                    for byte in buffer[..read_len].iter() {
-                        let _ = nb::block!(tx.write(*byte));
+    /// Write one response byte; `false` once the budget runs out. Callers may
+    /// ignore the result: once the budget is spent every further write fails
+    /// immediately, so the remainder of a response is dropped instead of
+    /// hanging on a host that stopped reading.
+    fn send_byte(&mut self, byte: u8) -> bool {
+        loop {
+            match self.link.write_byte(byte) {
+                Ok(()) => return true,
+                Err(nb::Error::WouldBlock) => {
+                    if self.spins == 0 {
+                        return false;
                     }
-                } else {
-                    let _ = nb::block!(tx.write(cmd::RSP_ERR));
+                    self.spins -= 1;
                 }
-            }
-
-            cmd::CMD_WRITE_FLASH => {
-                // Read address (4 bytes) and length (2 bytes)
-                let addr = {
-                    let b0 = nb::block!(rx.read()).unwrap_or(0);
-                    let b1 = nb::block!(rx.read()).unwrap_or(0);
-                    let b2 = nb::block!(rx.read()).unwrap_or(0);
-                    let b3 = nb::block!(rx.read()).unwrap_or(0);
-                    u32::from_le_bytes([b0, b1, b2, b3])
-                };
-                let len = {
-                    let low = nb::block!(rx.read()).unwrap_or(0);
-                    let high = nb::block!(rx.read()).unwrap_or(0);
-                    u16::from_le_bytes([low, high]) as usize
-                };
-
-                // Clamp length to buffer size
-                let write_len = len.min(buffer.len());
-
-                // Read data to write
-                for byte in buffer[..write_len].iter_mut() {
-                    *byte = nb::block!(rx.read()).unwrap_or(0);
-                }
-
-                if icp.icp_write_flash(addr, &buffer[..write_len]) {
-                    let _ = nb::block!(tx.write(cmd::RSP_OK));
-                } else {
-                    let _ = nb::block!(tx.write(cmd::RSP_ERR));
-                }
-            }
-
-            cmd::CMD_SEND_KEY => {
-                let mut key = [0u8; 8];
-                for b in key.iter_mut() {
-                    *b = nb::block!(rx.read()).unwrap_or(0);
-                }
-                let verify_addr = {
-                    let b0 = nb::block!(rx.read()).unwrap_or(0);
-                    let b1 = nb::block!(rx.read()).unwrap_or(0);
-                    let b2 = nb::block!(rx.read()).unwrap_or(0);
-                    let b3 = nb::block!(rx.read()).unwrap_or(0);
-                    u32::from_le_bytes([b0, b1, b2, b3])
-                };
-
-                let marker = icp.icp_send_key(&key, verify_addr);
-                let _ = nb::block!(tx.write(cmd::RSP_DATA));
-                let _ = nb::block!(tx.write(marker));
-            }
-
-            cmd::CMD_ERASE_EEPROM_PAGE => {
-                // Read address (4 bytes)
-                let addr = {
-                    let b0 = nb::block!(rx.read()).unwrap_or(0);
-                    let b1 = nb::block!(rx.read()).unwrap_or(0);
-                    let b2 = nb::block!(rx.read()).unwrap_or(0);
-                    let b3 = nb::block!(rx.read()).unwrap_or(0);
-                    u32::from_le_bytes([b0, b1, b2, b3])
-                };
-
-                if icp.icp_erase_eeprom_page(addr) {
-                    let _ = nb::block!(tx.write(cmd::RSP_OK));
-                } else {
-                    let _ = nb::block!(tx.write(cmd::RSP_ERR));
-                }
-            }
-
-            cmd::CMD_ERASE_FLASH_SECTOR => {
-                // Read address (4 bytes)
-                let addr = {
-                    let b0 = nb::block!(rx.read()).unwrap_or(0);
-                    let b1 = nb::block!(rx.read()).unwrap_or(0);
-                    let b2 = nb::block!(rx.read()).unwrap_or(0);
-                    let b3 = nb::block!(rx.read()).unwrap_or(0);
-                    u32::from_le_bytes([b0, b1, b2, b3])
-                };
-
-                if icp.icp_erase_flash(addr) {
-                    let _ = nb::block!(tx.write(cmd::RSP_OK));
-                } else {
-                    let _ = nb::block!(tx.write(cmd::RSP_ERR));
-                }
-            }
-
-            cmd::CMD_MASS_ERASE => {
-                let mode = nb::block!(rx.read()).unwrap_or(1);
-                if icp.icp_mass_erase(mode) {
-                    let _ = nb::block!(tx.write(cmd::RSP_OK));
-                } else {
-                    let _ = nb::block!(tx.write(cmd::RSP_ERR));
-                }
-            }
-
-            cmd::CMD_WRITE_CUSTOM_REGION => {
-                // Read address (4 bytes)
-                let addr = {
-                    let b0 = nb::block!(rx.read()).unwrap_or(0);
-                    let b1 = nb::block!(rx.read()).unwrap_or(0);
-                    let b2 = nb::block!(rx.read()).unwrap_or(0);
-                    let b3 = nb::block!(rx.read()).unwrap_or(0);
-                    u32::from_le_bytes([b0, b1, b2, b3])
-                };
-                // Read length (2 bytes)
-                let len = {
-                    let low = nb::block!(rx.read()).unwrap_or(0);
-                    let high = nb::block!(rx.read()).unwrap_or(0);
-                    u16::from_le_bytes([low, high]) as usize
-                };
-
-                // Clamp length to buffer size
-                let write_len = len.min(buffer.len());
-
-                // Read data to write
-                for byte in buffer[..write_len].iter_mut() {
-                    *byte = nb::block!(rx.read()).unwrap_or(0);
-                }
-
-                if icp.icp_write_custom_region(addr, &buffer[..write_len]) {
-                    let _ = nb::block!(tx.write(cmd::RSP_OK));
-                } else {
-                    let _ = nb::block!(tx.write(cmd::RSP_ERR));
-                }
-            }
-
-            _ => {
-                // Unknown command
-                let _ = nb::block!(tx.write(cmd::RSP_ERR));
+                // The links are `Infallible`; unreachable.
+                Err(nb::Error::Other(_)) => return false,
             }
         }
     }
 }
 
+fn command_loop<L: HostLink>(link: &mut L, icp: &mut IcpController, buffer: &mut [u8; 1024]) -> ! {
+    loop {
+        // Wait for the next command. Unlike the waits inside a command, this
+        // one is intentionally unbounded: idle time on the link is normal,
+        // and on the CDC link `read_byte` services bus resets, so an
+        // unplug/replug recovers without a power cycle.
+        let Ok(cmd_byte) = nb::block!(link.read_byte());
+
+        // Fresh progress budget for this command's host I/O.
+        let mut io = HostIo::new(link);
+
+        match cmd_byte {
+            cmd::CMD_PING => {
+                // Simple ping response
+                let _ = io.send_byte(cmd::RSP_OK);
+                let _ = io.send_byte(b'S');
+                let _ = io.send_byte(b'W');
+            }
+
+            cmd::CMD_GET_VERSION => {
+                // Return firmware version (major, minor)
+                let _ = io.send_byte(cmd::RSP_DATA);
+                let _ = io.send_byte(VERSION_MAJOR);
+                let _ = io.send_byte(VERSION_MINOR);
+            }
+
+            cmd::CMD_CONNECT => {
+                if icp.connect() {
+                    let _ = io.send_byte(cmd::RSP_OK);
+                } else {
+                    let _ = io.send_byte(cmd::RSP_ERR);
+                }
+            }
+
+            cmd::CMD_DISCONNECT => {
+                icp.disconnect();
+                let _ = io.send_byte(cmd::RSP_OK);
+            }
+
+            cmd::CMD_GET_ID => {
+                let id = icp.jtag_get_id();
+                let _ = io.send_byte(cmd::RSP_DATA);
+                let _ = io.send_byte((id & 0xFF) as u8);
+                let _ = io.send_byte((id >> 8) as u8);
+            }
+
+            cmd::CMD_SET_CONFIG => {
+                let Some([chip_type]) = io.recv_args::<1>() else {
+                    continue;
+                };
+                icp.set_chip_type(chip_type);
+                let _ = io.send_byte(cmd::RSP_OK);
+            }
+
+            cmd::CMD_GET_CONFIG => {
+                if let Some(chip_type) = icp.chip_type {
+                    let _ = io.send_byte(cmd::RSP_DATA);
+                    let _ = io.send_byte(chip_type);
+                } else {
+                    let _ = io.send_byte(cmd::RSP_ERR);
+                }
+            }
+
+            cmd::CMD_READ_FLASH => {
+                // Read address (4 bytes) and length (2 bytes)
+                let Some([b0, b1, b2, b3, len_low, len_high]) = io.recv_args::<6>() else {
+                    continue;
+                };
+                let addr = u32::from_le_bytes([b0, b1, b2, b3]);
+                let len = u16::from_le_bytes([len_low, len_high]) as usize;
+
+                // Clamp length to buffer size
+                let read_len = len.min(buffer.len());
+
+                if icp.icp_read_flash(addr, &mut buffer[..read_len], false) {
+                    let _ = io.send_byte(cmd::RSP_DATA);
+                    let _ = io.send_byte(read_len as u8);
+                    let _ = io.send_byte((read_len >> 8) as u8);
+                    for byte in buffer[..read_len].iter() {
+                        let _ = io.send_byte(*byte);
+                    }
+                } else {
+                    let _ = io.send_byte(cmd::RSP_ERR);
+                }
+            }
+
+            cmd::CMD_READ_CUSTOM_REGION => {
+                // Read address (4 bytes) and length (2 bytes)
+                let Some([b0, b1, b2, b3, len_low, len_high]) = io.recv_args::<6>() else {
+                    continue;
+                };
+                let addr = u32::from_le_bytes([b0, b1, b2, b3]);
+                let len = u16::from_le_bytes([len_low, len_high]) as usize;
+
+                // Clamp length to buffer size
+                let read_len = len.min(buffer.len());
+
+                if icp.icp_read_flash(addr, &mut buffer[..read_len], true) {
+                    let _ = io.send_byte(cmd::RSP_DATA);
+                    let _ = io.send_byte(read_len as u8);
+                    let _ = io.send_byte((read_len >> 8) as u8);
+                    for byte in buffer[..read_len].iter() {
+                        let _ = io.send_byte(*byte);
+                    }
+                } else {
+                    let _ = io.send_byte(cmd::RSP_ERR);
+                }
+            }
+
+            cmd::CMD_WRITE_FLASH => {
+                // Read address (4 bytes) and length (2 bytes)
+                let Some([b0, b1, b2, b3, len_low, len_high]) = io.recv_args::<6>() else {
+                    continue;
+                };
+                let addr = u32::from_le_bytes([b0, b1, b2, b3]);
+                let len = u16::from_le_bytes([len_low, len_high]) as usize;
+
+                // Clamp length to buffer size
+                let write_len = len.min(buffer.len());
+
+                // Read data to write. If the host goes quiet mid-payload the
+                // command is abandoned, so a partial payload is never
+                // programmed into the target.
+                if !io.recv_slice(&mut buffer[..write_len]) {
+                    continue;
+                }
+
+                if icp.icp_write_flash(addr, &buffer[..write_len]) {
+                    let _ = io.send_byte(cmd::RSP_OK);
+                } else {
+                    let _ = io.send_byte(cmd::RSP_ERR);
+                }
+            }
+
+            cmd::CMD_SEND_KEY => {
+                // Unlock key (8 bytes) followed by the verification address
+                // (4 bytes)
+                let Some(args) = io.recv_args::<12>() else {
+                    continue;
+                };
+                let [k0, k1, k2, k3, k4, k5, k6, k7, a0, a1, a2, a3] = args;
+                let key = [k0, k1, k2, k3, k4, k5, k6, k7];
+                let verify_addr = u32::from_le_bytes([a0, a1, a2, a3]);
+
+                let marker = icp.icp_send_key(&key, verify_addr);
+                let _ = io.send_byte(cmd::RSP_DATA);
+                let _ = io.send_byte(marker);
+            }
+
+            cmd::CMD_ERASE_EEPROM_PAGE => {
+                // Read address (4 bytes)
+                let Some([b0, b1, b2, b3]) = io.recv_args::<4>() else {
+                    continue;
+                };
+                let addr = u32::from_le_bytes([b0, b1, b2, b3]);
+
+                if icp.icp_erase_eeprom_page(addr) {
+                    let _ = io.send_byte(cmd::RSP_OK);
+                } else {
+                    let _ = io.send_byte(cmd::RSP_ERR);
+                }
+            }
+
+            cmd::CMD_ERASE_FLASH_SECTOR => {
+                // Read address (4 bytes)
+                let Some([b0, b1, b2, b3]) = io.recv_args::<4>() else {
+                    continue;
+                };
+                let addr = u32::from_le_bytes([b0, b1, b2, b3]);
+
+                if icp.icp_erase_flash(addr) {
+                    let _ = io.send_byte(cmd::RSP_OK);
+                } else {
+                    let _ = io.send_byte(cmd::RSP_ERR);
+                }
+            }
+
+            cmd::CMD_MASS_ERASE => {
+                let Some([mode]) = io.recv_args::<1>() else {
+                    continue;
+                };
+                if icp.icp_mass_erase(mode) {
+                    let _ = io.send_byte(cmd::RSP_OK);
+                } else {
+                    let _ = io.send_byte(cmd::RSP_ERR);
+                }
+            }
+
+            cmd::CMD_WRITE_CUSTOM_REGION => {
+                // Read address (4 bytes)
+                let Some([b0, b1, b2, b3]) = io.recv_args::<4>() else {
+                    continue;
+                };
+                let addr = u32::from_le_bytes([b0, b1, b2, b3]);
+                // Read length (2 bytes)
+                let Some([len_low, len_high]) = io.recv_args::<2>() else {
+                    continue;
+                };
+                let len = u16::from_le_bytes([len_low, len_high]) as usize;
+
+                // Clamp length to buffer size
+                let write_len = len.min(buffer.len());
+
+                // Read data to write; abandon the command if the host goes
+                // quiet so a partial payload is never programmed.
+                if !io.recv_slice(&mut buffer[..write_len]) {
+                    continue;
+                }
+
+                if icp.icp_write_custom_region(addr, &buffer[..write_len]) {
+                    let _ = io.send_byte(cmd::RSP_OK);
+                } else {
+                    let _ = io.send_byte(cmd::RSP_ERR);
+                }
+            }
+
+            _ => {
+                // Unknown command
+                let _ = io.send_byte(cmd::RSP_ERR);
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "atmega32u4"))]
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    let dp = pac::Peripherals::take().unwrap();
+    // `take` is a singleton and `main` already claimed the peripherals, so
+    // steal them instead. Sound here: this firmware enables no interrupts,
+    // so nothing else runs in the panic path.
+    let dp = unsafe { pac::Peripherals::steal() };
     #[cfg(feature = "atmega328p")]
     let pins = Pins::new(dp.PORTB, dp.PORTC, dp.PORTD);
     #[cfg(feature = "atmega328pb")]
@@ -1140,5 +1304,23 @@ fn panic(_info: &PanicInfo) -> ! {
 
     loop {
         let _ = nb::block!(tx.write(b'P'));
+    }
+}
+
+// The 32U4 has no UART for the host; signal a panic by blinking the RX LED
+// (PB0, connected to the Leonardo's RX LED).
+#[cfg(feature = "atmega32u4")]
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    // `take` is a singleton and `main` already claimed the peripherals, so
+    // steal them instead. Sound here: this firmware enables no interrupts,
+    // so nothing else runs in the panic path.
+    let dp = unsafe { pac::Peripherals::steal() };
+    let pins = Pins::new(dp.PORTB, dp.PORTC, dp.PORTD, dp.PORTE, dp.PORTF);
+    let mut led = pins.pb0.into_output();
+    let mut delay = Delay::<MHz16>::new();
+    loop {
+        led.toggle();
+        delay.delay_ms(200_u8);
     }
 }
